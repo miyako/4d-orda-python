@@ -22,11 +22,31 @@ total = db.compute("Employee", "salary", "sum")
 city = db.call("City.getCity", "Aguada")         # exposed 4D function
 ```
 
+Keep a result on the server and use it more than once:
+
+```python
+with db.select("Employee", "salary > :1", [20000]) as rich, db.select("Employee", "city = :1", ["Paris"]) as paris:
+    with rich & paris as both:                    # also | and -, .filter(), .order_by(), .intersects()
+        print(len(both), [r["lastName"] for r in both.rows("lastName", limit=20, offset=40)])
+```
+
+Large files, and query plans:
+
+```python
+with open("scan.pdf", "rb") as f:
+    row = db.update(row, {"document": db.upload(f)})
+with open("copy.pdf", "wb") as f:
+    db.fetch_deferred(row["document"], to=f)
+print(db.explain("Employee", "salary > :1", [20000])["path"])
+```
+
 - In 4D: enable *Expose as REST server*, use force login, and write an exposed `authentify()` that calls
   `Session.setPrivileges()`. Without force login, every exposed table is open to anyone.
 - `=` treats `@` as a wildcard, even in bound values. Use `===` for exact matches.
 - 4D has no standard "wrong password" reply. Check `db.login_result`, or expect `AuthError` on the first read.
-- Pass a `FileSession` in web applications, so workers share one 4D session and licence.
+- Pass a `FileSession` in web applications, so workers share one 4D session and licence. Each server and
+  login gets its own file beside the path you give. Keep that folder private: the files are logins.
+- With a `FileSession`, the login happens at the first request that needs it, not in `connect()`.
 - Use one connection per thread.
 
 ## Check it against your server

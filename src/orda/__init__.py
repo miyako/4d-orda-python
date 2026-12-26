@@ -10,6 +10,7 @@ A Connection owns one socket and one 4D session. Do not share it between threads
 """
 import contextlib
 import datetime as _dt
+import hashlib
 import http.client
 import json
 import os
@@ -22,7 +23,7 @@ try:
 except ImportError:         # Windows
     fcntl = None
 
-__all__ = ["connect", "Connection", "Statement", "Row", "Ref", "Deferred", "FileSession",
+__all__ = ["connect", "Connection", "Selection", "Statement", "Row", "Ref", "Deferred", "FileSession",
            "Error", "InterfaceError", "NotSupportedError", "NetworkError", "ServerError",
            "AuthError", "NoLicenseError", "StaleEntityError", "LockedError"]
 
@@ -216,15 +217,18 @@ class Statement:
     Pages after the first come from an entity set held by the server, so the
     result does not shift while it is being read.
     """
-    def __init__(self, db, dataclass, where, columns, order, limit, page, timeout):
+    def __init__(self, db, dataclass, where, columns, order, limit, page, timeout, source=None, offset=0):
         if page < 1 or (limit is not None and limit < 1):
             raise InterfaceError("page and limit must be at least 1")
+        if offset < 0:
+            raise InterfaceError("offset must not be negative")
         self.db, self.dataclass, self.where = db, dataclass, where
         self.columns = _columns(columns)
         self._path = _name(dataclass)
         self._attrs = "$attributes=" + ",".join(map(_pct, self.columns)) if self.columns else None
         self._order = _order(order) if order else None
         self.limit, self.page, self.timeout = limit, page, timeout
+        self._source, self._offset = source, offset     # a Selection to read from, which stays open
         self.rowcount, self._set, self._buf, self._next, self._end = -1, None, [], 0, 0
 
     def execute(self, params=None):
@@ -234,12 +238,16 @@ class Statement:
             raise InterfaceError("values were bound but there is no filter")
         query += [q for q in (self._order, self._attrs) if q]
         size = self._size(0, self.limit)
-        body = self.db._request("GET", self._path, query + [
-            "$method=entityset", "$timeout=%d" % self.timeout, "$skip=0", "$top=%d" % size])
-        uri = body.get("__ENTITYSET")
-        self._set = uri.split("?")[0].rstrip("/").rsplit("/", 1)[-1] if uri else None
+        if self._source:
+            path = self._source._path
+        else:
+            path = self._path
+            query += ["$method=entityset", "$timeout=%d" % self.timeout]
+        body = self.db._request("GET", path, query + ["$skip=%d" % self._offset, "$top=%d" % size])
+        self._set = self._source.id if self._source else _set_id(body)
         self.rowcount = body.get("__COUNT", 0)
-        self._end = self.rowcount if self.limit is None else min(self.rowcount, self.limit)
+        self._next = self._offset
+        self._end = self.rowcount if self.limit is None else min(self.rowcount, self._offset + self.limit)
         self._take(body, size)
         return self
 
@@ -279,18 +287,8 @@ class Statement:
 
     def _release(self):
         held, self._set = self._set, None
-        if not held:
-            return
-        try:
-            if self.db._has_release:
-                try:
-                    self.db._request("POST", self._path + "/$entityset/$release", body=[held], retry=False)
-                    return
-                except ServerError:
-                    self.db._has_release = False    # added in 4D 21 R4
-            self.db._request("GET", "%s/$entityset/%s" % (self._path, held), ["$method=release"], retry=False)
-        except Error:
-            pass    # cleanup only: the set expires by itself after `timeout` seconds
+        if held and not self._source:
+            self.db._release_set(self._path, held)
 
     def close(self):
         self._release()
@@ -302,19 +300,126 @@ class Statement:
         self.close()
 
 
+def _set_id(body):
+    uri = body.get("__ENTITYSET")
+    return uri.split("?")[0].rstrip("/").rsplit("/", 1)[-1] if uri else None
+
+
+class Selection:
+    """A result held on the server, to be read, narrowed, sorted and combined many times.
+
+        with db.select("Employee", "salary > :1", [20000]) as rich:
+            print(len(rich))
+            for row in rich.order_by("lastName desc").rows("lastName", limit=20): ...
+
+    Every operation returns a new Selection and leaves this one as it was. Release each of them
+    (or use `with`): it holds server memory until it has been unused for `timeout` seconds.
+    """
+    def __init__(self, db, dataclass, body, timeout):
+        self.db, self.dataclass, self.timeout = db, dataclass, timeout
+        self.id, self._count = _set_id(body), body.get("__COUNT", 0)
+        if not self.id:
+            raise NotSupportedError("the server did not return an entity set")
+        self._path = "%s/$entityset/%s" % (_name(dataclass), self.id)
+
+    def __len__(self):
+        """Number of entities when the selection was made. Includes any deleted since; see clean()."""
+        return self._count
+
+    def __bool__(self):
+        return self._count > 0
+
+    def _derive(self, query):
+        return Selection(self.db, self.dataclass, self.db._request("GET", self._live(), query + [
+            "$method=entityset", "$timeout=%d" % self.timeout, "$skip=0", "$top=1"]), self.timeout)
+
+    def _live(self):
+        if not self.id:
+            raise InterfaceError("this selection has been released")
+        return self._path
+
+    def filter(self, where, params=None):
+        return self._derive([bind(where, params)])
+
+    def order_by(self, order):
+        return self._derive([_order(order)])
+
+    def clean(self):
+        """Without the entities deleted since it was made."""
+        return self._derive(["$clean=true"])
+
+    def _with(self, operator, other):
+        self._live(), other._live()
+        if other.db is not self.db or other.dataclass != self.dataclass:
+            raise InterfaceError("both selections must come from this connection and from %s" % self.dataclass)
+        return ["$logicOperator=" + operator, "$otherCollection=" + other.id]
+
+    def intersection(self, other):
+        return self._derive(self._with("AND", other))
+
+    def union(self, other):
+        return self._derive(self._with("OR", other))
+
+    def difference(self, other):
+        return self._derive(self._with("EXCEPT", other))
+
+    __and__, __or__, __sub__ = intersection, union, difference
+
+    def intersects(self, other):
+        """True if both hold at least one common entity. Nothing is created on the server."""
+        out = self.db._request("GET", self._live(), self._with("INTERSECT", other))
+        return bool(out.get("result") if isinstance(out, dict) else out)
+
+    def rows(self, columns=None, limit=None, offset=0, page=100):
+        """A cursor over the entities, in the selection's order."""
+        self._live()
+        return Statement(self.db, self.dataclass, None, columns, None, limit, page, self.timeout, self, offset).execute()
+
+    def __iter__(self):
+        return iter(self.rows())
+
+    def release(self):
+        held, self.id = self.id, None
+        if held:
+            self.db._release_set(_name(self.dataclass), held)
+
+    def __enter__(self):
+        return self
+    def __exit__(self, *exc):
+        self.release()
+
+
 # ---------------------------------------------------------------- sessions and connection
 
 class FileSession:
-    """Keeps the 4D session cookie between processes, so each one does not take a licence."""
+    """Keeps 4D session cookies between processes, so each process does not take a licence.
+
+    Every server + login pair gets its own file, `path`.<id>. The id is derived from the full
+    credentials with a random key kept in `path`.key, so a wrong password can never find someone
+    else's session. A session is only written once 4D has accepted a request made with it.
+    """
     def __init__(self, path):
         self.path = path
-    @contextlib.contextmanager
+
+    def open(self, identity):
+        """The store for one login. `identity` is a string naming the server and credentials."""
+        with _locked(self.path + ".lock"):
+            try:
+                with open(self.path + ".key", "rb") as f:
+                    key = f.read()
+            except FileNotFoundError:
+                key = os.urandom(32)
+                _write(self.path + ".key", key)
+        name = hashlib.pbkdf2_hmac("sha256", identity.encode(), key, 20000, 16).hex()
+        return _SessionFile("%s.%s" % (self.path, name), "%s.lock%s" % (self.path, name[0]))
+
+
+class _SessionFile:
+    def __init__(self, path, lock_path):
+        self.path, self._lock_path = path, lock_path
     def lock(self):
         """Held while logging in, so that one worker logs in and the others reuse its session."""
-        with open(self.path + ".lock", "a") as f:
-            if fcntl:
-                fcntl.flock(f, fcntl.LOCK_EX)
-            yield
+        return _locked(self._lock_path)
     def load(self):
         try:
             with open(self.path) as f:
@@ -322,10 +427,24 @@ class FileSession:
         except (OSError, ValueError):
             return {}
     def save(self, cookies):
-        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(self.path)))     # mode 0600
-        with os.fdopen(fd, "w") as f:
-            json.dump(cookies, f)
-        os.replace(tmp, self.path)
+        _write(self.path, json.dumps(cookies).encode())
+    def clear(self):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.path)
+
+
+@contextlib.contextmanager
+def _locked(path):
+    with open(path, "a") as f:
+        if fcntl:
+            fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+def _write(path, data):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)))      # mode 0600
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
 
 
 def connect(url, **options):
@@ -335,6 +454,9 @@ def connect(url, **options):
 class Connection:
     """login="authentify" calls that datastore function with `credentials` as its argument.
     login="directory" uses the deprecated $directory/login (username, password).
+
+    Without `session` the login happens at once. With one, it happens at the first request that
+    needs it, and only if no usable session is stored; login_result stays None if there was one.
     """
     def __init__(self, url, credentials=None, login="authentify", session=None,
                  timeout=30, ssl_context=None):
@@ -347,42 +469,48 @@ class Connection:
         else:
             self._http = http.client.HTTPConnection(u.hostname, u.port, timeout=timeout)
         self._base = u.path.rstrip("/") + "/rest/"
-        self._credentials, self._login, self._session = credentials, login, session
-        self._cookies = dict(session.load()) if session else {}
+        self._credentials, self._login = credentials, login
+        self._store = session.open(json.dumps([u.scheme, u.hostname, u.port, self._base, login, credentials],
+                                              sort_keys=True)) if session else None
+        self._saved = self._store.load() if self._store else None
+        self._cookies = dict(self._saved or {})
         self._catalog, self._locks, self._has_release = None, set(), True
         self.login_result = None
-        if credentials is not None and not self._cookies:
-            self._renew(None)
+        if credentials is not None and not self._store:
+            self.login()
 
     # -- transport
 
-    def _send(self, method, path, query=(), body=None, headers=None, raw=False):
+    def _send(self, method, path, query=(), body=None, headers=None, raw=False, sink=None):
         target = self._base + path + ("?" + "&".join(query) if query else "")
         headers = dict(headers or {}, Accept="*/*" if raw else "application/json")
         if self._cookies:
             headers["Cookie"] = "; ".join("%s=%s" % kv for kv in self._cookies.items())
-        if body is not None and not isinstance(body, bytes):
+        if body is not None and not isinstance(body, bytes) and not hasattr(body, "read"):
             body = json.dumps(body, separators=(",", ":"), default=_param).encode()
             headers["Content-Type"] = "application/json"
+        started = False
         for attempt in (0, 1):
             try:
                 self._http.request(method, target, body, headers)
                 r = self._http.getresponse()
-                data = r.read()
+                if sink is not None and r.status == 200:
+                    data = b""
+                    while chunk := r.read(65536):
+                        started = True
+                        sink.write(chunk)
+                else:
+                    data = r.read()
                 break
             except (OSError, http.client.HTTPException) as e:
                 self._http.close()
-                # A kept-alive socket may have been dropped. Only a read is safe to repeat.
-                if attempt or method != "GET" or isinstance(e, TimeoutError):
+                # A kept-alive socket may have been dropped. Only a read is safe to repeat,
+                # and not once part of it has been written to the caller's file.
+                if attempt or method != "GET" or started or isinstance(e, TimeoutError):
                     raise NetworkError("%s /rest/%s: %s" % (method, path, e)) from e
-        before = dict(self._cookies)
         for line in r.headers.get_all("Set-Cookie") or []:
             name, _, value = line.split(";", 1)[0].strip().partition("=")
             self._cookies[name] = value
-        # With credentials, only login() saves: a 401 hands out a guest cookie that must not
-        # replace a session another worker has just opened.
-        if self._session and self._credentials is None and self._cookies != before:
-            self._session.save(self._cookies)
         if raw and r.status == 200:
             return r.status, data
         try:
@@ -390,29 +518,42 @@ class Connection:
         except ValueError:
             return r.status, data.decode("utf-8", "replace")
 
-    def _request(self, method, path, query=(), body=None, headers=None, raw=False, retry=True):
-        status, out = self._send(method, path, query, body, headers, raw)
+    def _request(self, method, path, query=(), body=None, headers=None, raw=False, retry=True, sink=None):
+        start = body.tell() if hasattr(body, "read") else None
+
+        def go():
+            if start is not None:
+                body.seek(start)
+            status, out = self._send(method, path, query, body, headers, raw, sink)
+            # Save a session only after a request that a guest could not have made. A 401 hands out
+            # a guest cookie, and $catalog answers guests too; neither proves the login worked.
+            if (self._store and retry and status == 200 and self._cookies != self._saved
+                    and not path.startswith("$catalog/$")):
+                self._store.save(self._cookies)
+                self._saved = dict(self._cookies)
+            return status, out
+
+        status, out = go()
         if status == 401 and retry and self._credentials is not None:
             if self._locks:
                 self._locks.clear()
                 raise AuthError("the 4D session ended and its record locks are gone", 401, payload=out)
-            status, out = self._renew(lambda: self._send(method, path, query, body, headers, raw))
+            status, out = self._renew(go)
         check_response(status, out)
         return out
 
     def _renew(self, again):
         """Get a logged-in session, preferring one another worker has just opened."""
-        with self._session.lock() if self._session else contextlib.nullcontext():
-            shared = self._session.load() if self._session else {}
+        with self._store.lock() if self._store else contextlib.nullcontext():
+            shared = self._store.load() if self._store else {}
             if shared and shared != self._cookies:
-                self._cookies = dict(shared)
-                if again is None:
-                    return None
+                self._cookies, self._saved = dict(shared), shared
                 status, out = again()
                 if status != 401:
                     return status, out
             self.login()
-        return again() if again else None
+            self._saved = None
+            return again()
 
     def login(self):
         if self._login == "directory":
@@ -420,8 +561,6 @@ class Connection:
             self.login_result = self._request("POST", "$directory/login", headers=head, retry=False)
         else:
             self.login_result = self.call(self._login, self._credentials, _retry=False)
-        if self._session:
-            self._session.save(self._cookies)
         return self.login_result
 
     def close(self):
@@ -431,9 +570,9 @@ class Connection:
     def logout(self):
         """End the server session. UNDOCUMENTED: the request 4D's own web client sends."""
         self._request("POST", "$infos", retry=False)
-        self._cookies = {}
-        if self._session:
-            self._session.save({})
+        self._cookies, self._saved = {}, None
+        if self._store:
+            self._store.clear()
 
     def __enter__(self):
         return self
@@ -464,7 +603,7 @@ class Connection:
             a = self.catalog.get(dataclass, {}).get("attributes", {}).get(part)
             if a is None:
                 return {}
-            dataclass = a.get("type")
+            dataclass = self._attribute_target(a)
         return a
 
     # -- decoding
@@ -535,6 +674,31 @@ class Connection:
     def query(self, dataclass, where=None, params=None, **options):
         return self.prepare(dataclass, where, **options).execute(params)
 
+    def select(self, dataclass, where=None, params=None, order=None, timeout=600):
+        """Keep a result on the server as a Selection, to use more than once."""
+        if params and not where:
+            raise InterfaceError("values were bound but there is no filter")
+        return Selection(self, dataclass, self._request("GET", _name(dataclass),
+                         ([bind(where, params)] if where else []) + ([_order(order)] if order else [])
+                         + ["$method=entityset", "$timeout=%d" % timeout, "$skip=0", "$top=1"]), timeout)
+
+    def _release_set(self, path, held):
+        try:
+            if self._has_release:
+                try:
+                    self._request("POST", path + "/$entityset/$release", body=[held], retry=False)
+                    return
+                except ServerError:
+                    self._has_release = False       # added in 4D 21 R4
+            self._request("GET", "%s/$entityset/%s" % (path, held), ["$method=release"], retry=False)
+        except Error:
+            pass    # cleanup only: the set expires by itself after its timeout
+
+    def explain(self, dataclass, where, params=None):
+        """Run a filter and return {"plan": as given, "path": as executed, with times and counts}."""
+        out = self._request("GET", _name(dataclass), [bind(where, params), "$queryplan=true", "$querypath=true", "$top=1"])
+        return {"plan": out.get("__queryPlan"), "path": out.get("__queryPath")}
+
     def get(self, dataclass, key, columns=None):
         columns = _columns(columns)
         raw = self._request("GET", self._entity(dataclass, key),
@@ -557,13 +721,14 @@ class Connection:
     def _attr_path(dataclass, attribute):
         return _name(dataclass) + "/" + _name(attribute, "attribute", r"[^\W\d]\w*(\.[^\W\d]\w*)*")
 
-    def fetch_deferred(self, deferred):
-        """Bytes of an image or BLOB."""
-        path = urlsplit(deferred.uri)
-        if "/rest/" not in path.path:
+    def fetch_deferred(self, deferred, to=None):
+        """Bytes of an image or BLOB. With `to`, a binary file, write there piece by piece and return None."""
+        uri = urlsplit(deferred.uri)
+        if "/rest/" not in uri.path:
             raise InterfaceError("unexpected uri %r" % deferred.uri)
-        return self._request("GET", quote(path.path.split("/rest/", 1)[1], safe="/()[],$%"),
-                             [path.query] if path.query else [], raw=True)
+        data = self._request("GET", quote(uri.path.split("/rest/", 1)[1], safe="/()[],$%"),
+                             [uri.query] if uri.query else [], raw=True, sink=to)
+        return data if to is None else None
 
     # -- writing
 
@@ -606,9 +771,16 @@ class Connection:
         self._request("POST", _name(dataclass), [bind(where, params), "$method=delete"])
 
     def upload(self, data, image=False):
-        """Send bytes; the returned value can be saved into an image or BLOB attribute."""
-        out = self._request("POST", "$upload", ["$rawPict=true" if image else "$binary=true"], bytes(data),
-                            {"Content-Type": "application/octet-stream"})
+        """Send bytes, or a seekable binary file piece by piece, from its current position.
+        The returned value can be saved into an image or BLOB attribute."""
+        headers = {"Content-Type": "application/octet-stream"}
+        if hasattr(data, "read"):
+            start = data.tell()
+            headers["Content-Length"] = str(data.seek(0, os.SEEK_END) - start)
+            data.seek(start)
+        else:
+            data = bytes(data)
+        out = self._request("POST", "$upload", ["$rawPict=true" if image else "$binary=true"], data, headers)
         return {"ID": out["ID"]}
 
     def lock(self, row):
@@ -627,17 +799,20 @@ class Connection:
 
     def call(self, function, *args, on=None, singleton=False, _retry=True):
         """call("fn") datastore, call("Class.fn") dataclass or selection,
-        call("fn", on=row) entity, call("Singleton.fn", singleton=True)."""
+        call("fn", on=row) entity, call("fn", on=selection), call("Singleton.fn", singleton=True)."""
         owner, _, name = function.rpartition(".")
         name = _name(name)
-        if on is not None:
+        if isinstance(on, Selection):
+            path = "%s/%s/$entityset/%s" % (_name(on.dataclass), name, on._live() and on.id)
+        elif on is not None:
             path = "%s/%s" % (self._entity(on.dataclass, on.key), name)
         elif singleton:
             path = "$singleton/%s/%s" % (_name(owner), name)
         else:
             path = "%s/%s" % (_name(owner) if owner else "$catalog", name)
-        args = [{"__DATACLASS": a.dataclass, "__ENTITY": True, "__KEY": a.key} if isinstance(a, Row) else a
-                for a in args]
+        args = [{"__DATACLASS": a.dataclass, "__ENTITY": True, "__KEY": a.key} if isinstance(a, Row)
+                else {"__DATASET": a._live() and a.id, "__ENTITIES": True} if isinstance(a, Selection)
+                else a for a in args]
         out = self._request("POST", path, body=args, retry=_retry)
         if isinstance(out, dict):
             if set(out) == {"result"}:

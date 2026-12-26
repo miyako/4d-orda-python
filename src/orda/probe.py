@@ -107,6 +107,20 @@ def bad_filter():
     except orda.ServerError as e:
         return True, "HTTP %s, errCode %s" % (e.http_status, e.code)
 
+def selections():
+    top = max(r[key] for r in sample)
+    with db.select(cls, "%s <= :1" % key, [top], order=key) as few, few.order_by(key + " desc") as back, \
+            few.filter("%s < :1" % key, [top]) as less, few - less as last, less & few as same, less | last as both:
+        asc, desc = ([r.key for r in x.rows(key, limit=1000)] for x in (few, back))
+        ok = (asc == desc[::-1] and len(less) == len(few) - 1 and len(last) == 1 and len(same) == len(less)
+              and len(both) == len(few) and few.intersects(less) and not last.intersects(less))
+        return ok, "sizes %s, intersects %s/%s" % ([len(x) for x in (few, less, last, same, both)],
+                                                   few.intersects(less), last.intersects(less))
+
+def explain():
+    out = db.explain(cls, "%s = :1" % key, [sample[0][key]])
+    return bool(out["plan"] and out["path"]), "plan: %s, path: %s" % (bool(out["plan"]), bool(out["path"]))
+
 check("read by primary key", lambda: (db.get(cls, sample[0].key).key == sample[0].key, ""))
 check("$attributes limits columns", lambda: (list(db.get(cls, sample[0].key, [key])) == [key], ""))
 check("paging through an entity set", paging)
@@ -116,6 +130,8 @@ check("bound number value", by_value(number))
 check("bound date value (time zones!)", by_value(date))
 check("quotes and backslashes", quotes)
 check("@ is a wildcard for =, not for ===", wildcard)
+check("selections: sort, filter, combine", selections)
+check("query plan and path together", explain)
 check("bad filter is reported as an error", bad_filter)
 check("$compute", lambda: (db.compute(cls, number, "count") > 0, "") if number else (None, "no number attribute"))
 check("$distinct", lambda: (isinstance(db.distinct(cls, text, limit=2), list), "") if text else (None, "no text attribute"))

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "orda-python"
-version = "0.1.0"
+version = "0.2.1"
 description = "Query and update a 4D datastore from Python, over REST. Unofficial."
 readme = "README.md"
 requires-python = ">=3.10"

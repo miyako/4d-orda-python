@@ -1,4 +1,5 @@
 import datetime as dt
+import io
 import json
 import os
 import sys
@@ -100,6 +101,7 @@ class Live(unittest.TestCase):
         self.assertEqual((row["employer"].dataclass, row["employer"].key), ("Company", "2"))
         self.assertEqual(self.db.get("Employee", 1, "employer.*")["employer"]["name"], "Globex")
         self.assertEqual(len(self.db.get("Company", 1, "staff.lastName")["staff.lastName"]), 12)
+        self.assertEqual(self.db.get("Company", 1, "staff.hired")["staff.hired"][0], dt.date(2020, 2, 2))
         self.assertIsInstance(self.db.get("Company", 1)["staff"], orda.Deferred)
 
     def test_write_cycle(self):
@@ -154,32 +156,111 @@ class Live(unittest.TestCase):
             with self.assertRaises(orda.AuthError):
                 self.db.get("Employee", 1)
 
+    def seats(self):
+        return sum(self.store.sessions.values())
+
     def test_sessions(self):
         with tempfile.TemporaryDirectory() as d:
-            keep = orda.FileSession(os.path.join(d, "s.json"))
-            orda.connect(self.url, credentials=LOGIN, session=keep).close()
-            for _ in range(5):                       # five "requests", still one seat
+            keep = orda.FileSession(os.path.join(d, "s"))
+            for _ in range(5):                       # five "requests", one seat besides self.db
                 with orda.connect(self.url, credentials=LOGIN, session=keep) as db:
                     db.get("Employee", 1)
-            self.assertEqual(sum(self.store.sessions.values()), 2)
+            self.assertEqual(self.seats(), 2)
             with self.assertRaises(orda.NoLicenseError):
                 orda.connect(self.url, credentials=LOGIN)
             self.store.sessions.clear()              # expiry: logs in again by itself
             with orda.connect(self.url, credentials=LOGIN, session=keep) as db:
                 self.assertEqual(db.get("Employee", 1)["ID"], 1)
                 db.logout()
-            self.assertEqual(keep.load(), {})
+            self.assertEqual(self.session_files(d), [])
+
+    @staticmethod
+    def session_files(d):
+        return [f for f in os.listdir(d) if len(f) == 34]       # "s." + 32 hex digits
+
+    def test_saved_session_belongs_to_one_login(self):
+        with tempfile.TemporaryDirectory() as d:
+            keep = orda.FileSession(os.path.join(d, "s"))
+            def read(url=self.url, **credentials):
+                with orda.connect(url, credentials=credentials, session=keep) as db:
+                    return db.get("Employee", 1)["ID"]
+            self.assertEqual(read(**LOGIN), 1)
+            with self.assertRaises(orda.AuthError):
+                read(name="Henry", password="wrong")
+            self.assertEqual(len(self.session_files(d)), 1)     # the failed login left nothing behind
+            self.store.seats = 3
+            self.assertEqual(read(name="Alice", password="123"), 1)
+            self.assertEqual((len(self.session_files(d)), self.seats()), (2, 3))
+            self.assertEqual(read(**LOGIN), 1)                  # Henry's session was not disturbed
+            self.assertEqual(self.seats(), 3)
+            self.assertEqual(os.stat(os.path.join(d, self.session_files(d)[0])).st_mode & 0o077, 0)
+
+    def test_guest_catalog_read_is_not_mistaken_for_a_login(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = orda.connect(self.url, credentials=LOGIN, session=orda.FileSession(os.path.join(d, "s")))
+            db.catalog
+            self.assertEqual(self.session_files(d), [])
+            db.get("Employee", 1)
+            self.assertEqual(len(self.session_files(d)), 1)
+            db.close()
 
     def test_expired_session_is_replaced_once_for_all_workers(self):
         with tempfile.TemporaryDirectory() as d:
-            keep = orda.FileSession(os.path.join(d, "s.json"))
+            keep = orda.FileSession(os.path.join(d, "s"))
             workers = [orda.connect(self.url, credentials=LOGIN, session=keep) for _ in range(4)]
-            self.store.sessions.clear()
-            with ThreadPoolExecutor(4) as pool:
-                self.assertEqual([r["ID"] for r in pool.map(lambda w: w.get("Employee", 1), workers)], [1] * 4)
-            self.assertEqual(sum(self.store.sessions.values()), 1)
+            for _ in ("first use", "after expiry"):
+                self.store.sessions.clear()
+                with ThreadPoolExecutor(4) as pool:
+                    self.assertEqual([r["ID"] for r in pool.map(lambda w: w.get("Employee", 1), workers)], [1] * 4)
+                self.assertEqual(self.seats(), 1)
             for w in workers:
                 w.close()
+
+    def test_selections(self):
+        ids = lambda s: [r["ID"] for r in s.rows("ID", page=4)]
+        rich = self.db.select("Employee", "salary > :1", [15000], order="ID")
+        self.assertEqual((len(rich), ids(rich), ids(rich)), (10, list(range(16, 26)), list(range(16, 26))))
+        acme = self.db.select("Employee", "employer.name === :1", ["Acme"])
+        self.assertEqual(ids(rich & acme), [16, 18, 20, 22, 24])
+        self.assertEqual(ids(rich - acme), [17, 19, 21, 23, 25])
+        self.assertEqual(len(rich | acme), 17)
+        self.assertTrue(rich.intersects(acme))
+        self.assertFalse(rich.intersects(self.db.select("Employee", "salary < 3000")))
+        self.assertEqual([r["ID"] for r in rich.order_by("ID desc").rows("ID", limit=3, offset=2, page=2)], [23, 22, 21])
+        self.assertEqual(ids(rich.filter("ID <= :max", {"max": 17})), [16, 17])
+        self.assertEqual(self.db.call("headcount", on=rich), 10)
+        self.assertEqual(self.db.call("echo", rich), [{"__DATASET": rich.id, "__ENTITIES": True}])
+        self.db.delete(self.db.get("Employee", 20))
+        self.assertEqual((len(rich), len(ids(rich)), len(rich.clean())), (10, 9, 9))
+        held = rich.id
+        rich.release()
+        self.assertNotIn(held, self.store.sets)
+        with self.assertRaises(orda.InterfaceError):
+            rich.rows()
+        with self.assertRaises(orda.InterfaceError):
+            acme & self.db.select("Company")
+
+    def test_explain_and_exact_integers(self):
+        out = self.db.explain("Employee", "salary > :1", [1000])
+        self.assertEqual(out["path"]["steps"][0]["recordsfounds"], 24)
+        self.assertIsNotNone(out["plan"])
+        row = self.db.update(self.db.get("Employee", 1), {"badge": 9223372036854775807})
+        self.assertEqual(row["badge"], 9223372036854775807)
+        self.assertEqual(self.db.query("Employee", "badge = :1", [9007199254740995]).rowcount, 1)
+
+    def test_streaming(self):
+        data = os.urandom(300000)
+        source, target = io.BytesIO(b"skip" + data), io.BytesIO()
+        source.seek(4)
+        self.store.sessions.clear()                  # so the upload is refused once, then sent again whole
+        row = self.db.get("Employee", 1)
+        self.store.sessions.clear()
+        ref = self.db.upload(source, image=True)
+        self.assertIsNone(self.db.fetch_deferred(self.db.update(row, {"photo": ref})["photo"], to=target))
+        self.assertEqual(target.getvalue(), data)
+        with self.assertRaises(orda.ServerError):
+            self.db.fetch_deferred(orda.Deferred("/rest/Employee(999)/photo"), to=target)
+        self.assertEqual(len(target.getvalue()), len(data))     # an error page is never written to the file
 
     def test_bad_password_surfaces_on_first_read(self):
         db = orda.connect(self.url, credentials={"name": "x", "password": "no"})
