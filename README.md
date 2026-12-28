@@ -60,4 +60,4 @@ It changes no records and prints no field values. It opens one session.
 
     python3 tests/test_orda.py
 
-`tests/spec/` is a copy of `conformance/` from `orda-spec`, where the protocol rules and limits are described.
+`tests/spec/` is a copy of `conformance/` from [`4d-orda-spec`](https://github.com/miyako/4d-orda-spec), where the protocol rules and limits are described.
