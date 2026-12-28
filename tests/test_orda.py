@@ -2,6 +2,7 @@ import datetime as dt
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -45,6 +46,23 @@ class Vectors(unittest.TestCase):
                 except orda.Error as e:
                     raised = type(e).__name__
                 self.assertEqual(raised, v["raises"])
+
+
+class LostWrites(unittest.TestCase):
+    def test_a_lost_write_is_reported_and_sent_once(self):
+        with subprocess.Popen([sys.executable, os.path.join(HERE, "spec", "drop.py")], text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as server:
+            try:
+                url = "http://127.0.0.1:" + server.stdout.readline().strip()
+                for write in (lambda db: db.call("write", 1), lambda db: db.logout(),
+                              lambda db: db.upload(io.BytesIO(b"data"))):
+                    with orda.connect(url) as db:
+                        db.catalog                  # leaves a connection open, which the server then drops
+                        with self.assertRaises(orda.NetworkError):
+                            write(db)
+            finally:
+                server.kill()
+            self.assertEqual(server.stderr.read().count("POST "), 3)
 
 
 class Live(unittest.TestCase):
